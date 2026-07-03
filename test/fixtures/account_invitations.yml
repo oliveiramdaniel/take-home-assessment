@@ -1,0 +1,24 @@
+# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
+
+pending_carol:
+  account: acme
+  invited_by: alice
+  email: carol@example.com
+  token: pending_carol_token
+  accepted_at: null
+
+accepted_dave:
+  account: acme
+  invited_by: alice
+  email: dave@example.com
+  token: accepted_dave_token
+  accepted_at: 2026-06-01 10:00:00
+
+# Pending invitation for an email with no User yet — exercises the
+# register-and-join path.
+pending_erin:
+  account: acme
+  invited_by: alice
+  email: erin@example.com
+  token: pending_erin_token
+  accepted_at: null

@@ -1,0 +1,519 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Samba: payment gateway simulator for the take-home test.
+#
+# Single executable with subcommands:
+#   bin/samba serve            runs the HTTP daemon (goes in Procfile.dev)
+#   bin/samba scenarios        lists the available scenarios (talks to the daemon)
+#   bin/samba deliver <name>   fires a scenario by name (talks to the daemon)
+#   bin/samba deliver <url>    fires a scenario downloaded from an http(s) url
+#                              (e.g. a GitHub gist raw file); the daemon caches
+#                              the download so a second run reuses it
+#
+# The client subcommands never start a server; they speak to a daemon already
+# up over local HTTP. State lives in memory only; restart wipes everything.
+#
+# Logs are JSONL on stdout: one JSON object per line, each recording a fact
+# that happened (past-tense event name plus the fact's data as fields).
+
+require "fileutils"
+require "json"
+require "net/http"
+require "openssl"
+require "securerandom"
+require "socket"
+require "uri"
+
+# Load a project-root .env when run directly (bin/samba serve, bin/samba
+# deliver) so a single .env can free ports across both this daemon and Rails.
+# Under bin/dev, foreman already injected these into the environment; Dotenv.load
+# does not overwrite existing vars, so foreman keeps precedence. dotenv is not a
+# project dependency (this script is otherwise stdlib-only), so load it only if
+# it happens to be available and carry on without it otherwise.
+begin
+  require "dotenv"
+  Dotenv.load(File.expand_path("../.env", __dir__))
+rescue LoadError
+  # dotenv not installed; .env is honored only via foreman (bin/dev).
+end
+
+module Samba
+  PORT = Integer(ENV.fetch("SAMBA_PORT", "8484"))
+  TARGET_URL = ENV.fetch("SAMBA_TARGET_URL", "http://localhost:3000/webhooks/samba_pay")
+  WEBHOOK_SECRET = ENV.fetch("SAMBA_WEBHOOK_SECRET", "whsec_sambapay_dev")
+  TIMEOUT_S = Integer(ENV.fetch("SAMBA_TIMEOUT_S", "5"))
+  MAX_ATTEMPTS = Integer(ENV.fetch("SAMBA_MAX_ATTEMPTS", "3"))
+  RETRY_DELAY_S = Integer(ENV.fetch("SAMBA_RETRY_DELAY_S", "5"))
+  SCENARIOS_DIR = ENV.fetch("SAMBA_SCENARIOS_DIR", File.expand_path("../vendor/samba/scenarios", __dir__))
+  LOG_FILE = ENV.fetch("SAMBA_LOG_FILE", File.expand_path("../log/samba.jsonl", __dir__))
+
+  STATUS_TEXT = {
+    200 => "OK",
+    202 => "Accepted",
+    404 => "Not Found",
+    422 => "Unprocessable Content"
+  }.freeze
+
+  # Scenario error carrying the HTTP status the control API responds with
+  # (404 or 422).
+  class ScenarioError < StandardError
+    attr_reader :status
+
+    def initialize(status, message)
+      @status = status
+      super(message)
+    end
+  end
+
+  # Guards every log line so stdout and the file stay one atomic write: lines
+  # never interleave or corrupt the JSONL when delivery threads log at once.
+  LOG_MUTEX = Mutex.new
+  @log_io = nil
+
+  # Raw scenario bodies downloaded from urls, kept in the daemon's memory keyed
+  # by url. The first deliver of a url fetches it; later ones reuse the bytes
+  # (placeholders are still freshly substituted per execution). State is lost on
+  # restart, like everything else here.
+  REMOTE_CACHE = {}
+  REMOTE_CACHE_MUTEX = Mutex.new
+
+  module_function
+
+  # --- Logging --------------------------------------------------------------
+
+  # Opens the daemon's append-only log sink. Only serve calls this; client
+  # subcommands leave @log_io nil and write to stdout only.
+  def open_log_file(path = LOG_FILE)
+    FileUtils.mkdir_p(File.dirname(path))
+    @log_io = File.open(path, "a")
+    @log_io.sync = true # flush per line so tail -f is live and a crash loses nothing
+  end
+
+  # One JSON line per fact: stdout always, plus the daemon's log file when open.
+  # The mutex covers the pair so concurrent lines stay whole and ordered.
+  def log(event, fields = {})
+    line = JSON.generate({ event: event }.merge(fields))
+    LOG_MUTEX.synchronize do
+      $stdout.puts(line)
+      @log_io&.puts(line)
+    end
+  end
+
+  # Fatal startup facts go to stderr (before the log file is open).
+  def log_fatal(event, fields = {})
+    warn JSON.generate({ event: event }.merge(fields))
+  end
+
+  def masked_secret
+    "#{WEBHOOK_SECRET[0, 9]}…"
+  end
+
+  def scenario_names
+    Dir.glob(File.join(SCENARIOS_DIR, "*.json")).map { |path| File.basename(path, ".json") }.sort
+  end
+
+  # --- Scenarios ------------------------------------------------------------
+
+  # Reads and prepares a scenario for one execution: parse, {{token}}
+  # placeholder substitution, validation. Reads from disk on every call, no
+  # caching; a new file in the folder is available without a restart.
+  def load_scenario(name)
+    unless name.match?(/\A[\w-]+\z/) && File.exist?(File.join(SCENARIOS_DIR, "#{name}.json"))
+      raise ScenarioError.new(404, %(scenario "#{name}" does not exist; available: #{scenario_names.join(", ")}))
+    end
+
+    prepare_scenario(name, File.read(File.join(SCENARIOS_DIR, "#{name}.json")))
+  end
+
+  # Same as load_scenario but the source is an http(s) url (e.g. a GitHub gist
+  # raw file). The raw bytes are downloaded once and cached by url; a repeat
+  # deliver of the same url reuses them instead of fetching again.
+  def load_remote_scenario(url)
+    raw = REMOTE_CACHE_MUTEX.synchronize { REMOTE_CACHE[url] }
+    if raw
+      log("scenario_cache_hit", url: url)
+    else
+      raw = download_scenario(url)
+      REMOTE_CACHE_MUTEX.synchronize { REMOTE_CACHE[url] = raw }
+    end
+
+    prepare_scenario(url, raw)
+  end
+
+  # Turns raw scenario JSON into a validated, ready-to-deliver scenario: parse,
+  # {{token}} substitution (fresh per call), validation. The label only names
+  # the source in error messages — a scenario name or a url.
+  def prepare_scenario(label, raw)
+    parsed = begin
+      JSON.parse(raw)
+    rescue JSON::ParserError => e
+      raise ScenarioError.new(422, %(scenario "#{label}": invalid JSON: #{e.message}))
+    end
+
+    tokens = Hash.new { |hash, key| hash[key] = SecureRandom.alphanumeric(6) }
+    scenario = substitute_placeholders(parsed, tokens)
+    validate_scenario(label, scenario)
+    scenario
+  end
+
+  # GETs the url with timeouts, following redirects (gist raw links can bounce
+  # to gist.githubusercontent.com). Any non-2xx, timeout, or transport error
+  # becomes a 422 ScenarioError so the client gets a clean message.
+  def download_scenario(url, redirects_left = 5)
+    uri = parse_remote_uri(url)
+    log("scenario_download_started", url: url)
+    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https",
+                                                   open_timeout: TIMEOUT_S, read_timeout: TIMEOUT_S) do |http|
+      http.request(Net::HTTP::Get.new(uri.request_uri))
+    end
+
+    case response
+    when Net::HTTPRedirection
+      raise ScenarioError.new(422, %(too many redirects downloading scenario from #{url})) if redirects_left.zero?
+
+      download_scenario(URI.join(url, response["location"]).to_s, redirects_left - 1)
+    when Net::HTTPSuccess
+      log("scenario_downloaded", url: url, bytes: response.body.bytesize)
+      response.body
+    else
+      raise ScenarioError.new(422, %(could not download scenario from #{url}: HTTP #{response.code} #{response.message}))
+    end
+  rescue ScenarioError
+    raise
+  rescue Net::OpenTimeout, Net::ReadTimeout
+    raise ScenarioError.new(422, %(timed out downloading scenario from #{url} after #{TIMEOUT_S}s))
+  rescue SocketError, SystemCallError, URI::Error => e
+    raise ScenarioError.new(422, %(could not download scenario from #{url}: #{e.class}: #{e.message}))
+  end
+
+  def parse_remote_uri(url)
+    uri = URI.parse(url)
+    # URI::HTTPS is a subclass of URI::HTTP, so this admits both schemes.
+    raise ScenarioError.new(422, %(not an http(s) url: #{url})) unless uri.is_a?(URI::HTTP) && uri.host
+
+    uri
+  rescue URI::InvalidURIError => e
+    raise ScenarioError.new(422, %(invalid url #{url}: #{e.message}))
+  end
+
+  # The same token gets the same value within one execution; different
+  # executions generate fresh values.
+  def substitute_placeholders(node, tokens)
+    case node
+    when Hash then node.transform_values { |value| substitute_placeholders(value, tokens) }
+    when Array then node.map { |value| substitute_placeholders(value, tokens) }
+    when String then node.gsub(/\{\{\s*(\w+)\s*\}\}/) { tokens[Regexp.last_match(1)] }
+    else node
+    end
+  end
+
+  def validate_scenario(name, scenario)
+    invalid = ->(detail) { raise ScenarioError.new(422, %(scenario "#{name}": #{detail})) }
+
+    invalid.call("the root must be a JSON object") unless scenario.is_a?(Hash)
+    invalid.call(%("description" must be a string)) unless scenario["description"].is_a?(String)
+
+    steps = scenario["steps"]
+    invalid.call(%("steps" must be a non-empty array)) unless steps.is_a?(Array) && !steps.empty?
+
+    steps.each_with_index do |step, index|
+      at = "step #{index + 1}"
+      invalid.call("#{at} must be an object") unless step.is_a?(Hash)
+
+      delay = step.fetch("delay_ms", 0)
+      invalid.call(%(#{at}: "delay_ms" must be an integer >= 0)) unless delay.is_a?(Integer) && delay >= 0
+
+      event = step["event"]
+      invalid.call(%(#{at}: "event" must be an object)) unless event.is_a?(Hash)
+      invalid.call(%(#{at}: "event.id" must be a string)) unless event["id"].is_a?(String)
+      invalid.call(%(#{at}: "event.type" must be a string)) unless event["type"].is_a?(String)
+    end
+  end
+
+  # For GET /scenarios: name, description and step count of each file.
+  def scenario_listing
+    scenario_names.map do |name|
+      parsed = JSON.parse(File.read(File.join(SCENARIOS_DIR, "#{name}.json")))
+      steps = parsed.is_a?(Hash) && parsed["steps"].is_a?(Array) ? parsed["steps"].size : 0
+      description = parsed.is_a?(Hash) && parsed["description"].is_a?(String) ? parsed["description"] : ""
+      { name: name, description: description, steps: steps }
+    rescue JSON::ParserError
+      { name: name, description: "(invalid JSON; POST /deliver/#{name} shows the error)", steps: 0 }
+    end
+  end
+
+  # --- Delivery -------------------------------------------------------------
+
+  # Each POST /deliver runs in its own thread. Steps of one scenario are
+  # sequential; scenarios fired in parallel interleave (realistic). The
+  # scenario_id (minted by deliver_route, returned in the 202) tags every line
+  # of this execution so concurrent runs stay correlatable in the log.
+  def deliver_scenario(name, scenario_id, scenario)
+    steps = scenario["steps"]
+    log("scenario_started", scenario: name, scenario_id: scenario_id, steps: steps.size)
+    steps.each { |step| deliver_step(name, scenario_id, step) }
+  rescue => e
+    log("scenario_failed", scenario: name, scenario_id: scenario_id, error: "#{e.class}: #{e.message}")
+  end
+
+  # A step that exhausts its attempts does not cancel the scenario; steps are
+  # independent (like a real gateway).
+  def deliver_step(scenario, scenario_id, step)
+    delay_ms = step.fetch("delay_ms", 0)
+    sleep(delay_ms / 1000.0) if delay_ms.positive?
+
+    event = step["event"]
+    body = JSON.generate(event) # the bytes sent are the bytes signed
+    uri = URI(TARGET_URL)
+
+    1.upto(MAX_ATTEMPTS) do |attempt|
+      log("delivery_attempted", scenario: scenario, scenario_id: scenario_id,
+                                event_type: event["type"], evt_id: event["id"],
+                                attempt: attempt, max_attempts: MAX_ATTEMPTS, target: TARGET_URL)
+      return if attempt_delivery(scenario, scenario_id, uri, event, body, attempt, retrying: attempt < MAX_ATTEMPTS)
+
+      if attempt < MAX_ATTEMPTS
+        sleep(RETRY_DELAY_S)
+      else
+        log("delivery_abandoned", scenario: scenario, scenario_id: scenario_id,
+                                  evt_id: event["id"], attempts: MAX_ATTEMPTS)
+      end
+    end
+  end
+
+  # One POST attempt. Success = any 2xx; 3xx is failure (redirects are not
+  # followed). The body is byte-for-byte identical across attempts; the
+  # signature is recomputed with a fresh timestamp (the event does not change,
+  # the delivery does).
+  def attempt_delivery(scenario, scenario_id, uri, event, body, attempt, retrying:)
+    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    http = Net::HTTP.new(uri.host, uri.port)
+    http.open_timeout = TIMEOUT_S
+    http.read_timeout = TIMEOUT_S
+
+    request = Net::HTTP::Post.new(uri.request_uri)
+    request["Content-Type"] = "application/json"
+    request["User-Agent"] = "SambaPay/1.0"
+    request["X-Samba-Signature"] = signature_header(body)
+    request.body = body
+
+    response = http.request(request)
+    duration_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at) * 1000).round
+    success = response.code.to_i.between?(200, 299)
+
+    fields = { scenario: scenario, scenario_id: scenario_id, evt_id: event["id"],
+               status: response.code.to_i, duration_ms: duration_ms,
+               attempt: attempt, max_attempts: MAX_ATTEMPTS }
+    fields[:retry_in_s] = RETRY_DELAY_S if !success && retrying
+    log("response_received", fields)
+    success
+  rescue Errno::ECONNREFUSED
+    log("delivery_failed", failure_fields(scenario, scenario_id, event, attempt, retrying,
+                                          error: "connection_refused", target: TARGET_URL))
+    false
+  rescue Net::OpenTimeout, Net::ReadTimeout
+    log("delivery_failed", failure_fields(scenario, scenario_id, event, attempt, retrying,
+                                          error: "timeout", timeout_s: TIMEOUT_S))
+    false
+  rescue SocketError, SystemCallError => e
+    log("delivery_failed", failure_fields(scenario, scenario_id, event, attempt, retrying, error: e.message))
+    false
+  end
+
+  def failure_fields(scenario, scenario_id, event, attempt, retrying, details)
+    fields = { scenario: scenario, scenario_id: scenario_id, evt_id: event["id"],
+               attempt: attempt, max_attempts: MAX_ATTEMPTS }.merge(details)
+    fields[:retry_in_s] = RETRY_DELAY_S if retrying
+    fields
+  end
+
+  def signature_header(body)
+    timestamp = Time.now.to_i
+    signature = OpenSSL::HMAC.hexdigest("SHA256", WEBHOOK_SECRET, "#{timestamp}.#{body}")
+    "t=#{timestamp},v1=#{signature}"
+  end
+
+  # --- HTTP daemon (plain sockets; webrick left the stdlib in Ruby 3+) ------
+
+  def serve
+    unless Dir.exist?(SCENARIOS_DIR)
+      log_fatal("startup_failed", error: "scenarios_dir_missing", dir: SCENARIOS_DIR)
+      exit 1
+    end
+
+    server = begin
+      TCPServer.new(PORT)
+    rescue Errno::EADDRINUSE
+      log_fatal("startup_failed", error: "port_in_use", port: PORT)
+      exit 1
+    end
+
+    trap("INT") { exit! 0 }
+    trap("TERM") { exit! 0 }
+
+    open_log_file
+    log("server_started", port: PORT, target: TARGET_URL, secret: masked_secret, scenarios: scenario_names)
+
+    loop do
+      client = server.accept
+      Thread.new(client) { |connection| handle_connection(connection) }
+    end
+  end
+
+  def handle_connection(client)
+    request_line = client.gets
+    return if request_line.nil?
+
+    method, path, = request_line.split(" ", 3)
+    skip_headers(client)
+    route(client, method, path)
+  rescue => e
+    log("control_request_failed", error: "#{e.class}: #{e.message}")
+  ensure
+    client.close rescue nil
+  end
+
+  def skip_headers(client)
+    loop do
+      line = client.gets
+      break if line.nil? || line.strip.empty?
+    end
+  end
+
+  def route(client, method, path)
+    route_path, _, query = path.partition("?")
+
+    if method == "GET" && route_path == "/scenarios"
+      respond(client, 200, scenario_listing)
+    elsif method == "POST" && route_path == "/deliver"
+      deliver_route(client, remote_url: query_param(query, "url"))
+    elsif method == "POST" && route_path.start_with?("/deliver/")
+      deliver_route(client, name: route_path.delete_prefix("/deliver/"))
+    else
+      respond(client, 404, {
+        error: "unknown route: #{method} #{route_path}",
+        routes: [ "GET /scenarios", "POST /deliver/{name}", "POST /deliver?url={http(s)-url}" ]
+      })
+    end
+  end
+
+  def query_param(query, key)
+    return nil if query.empty?
+
+    pair = URI.decode_www_form(query).assoc(key)
+    pair&.last
+  end
+
+  # Loads the scenario from a name (a file) or a url (a download), then fires it
+  # in a background thread. The id is minted here, before the 202, so the client
+  # gets it in the response body and it tags every log line of the run.
+  def deliver_route(client, name: nil, remote_url: nil)
+    if remote_url
+      return respond(client, 422, { error: %(POST /deliver requires a "url" query parameter) }) if remote_url.empty?
+
+      label = remote_url
+      scenario = load_remote_scenario(remote_url)
+    else
+      label = name
+      scenario = load_scenario(name)
+    end
+
+    scenario_id = "run_#{SecureRandom.hex(4)}"
+    Thread.new { deliver_scenario(label, scenario_id, scenario) }
+    respond(client, 202, { scenario: label, scenario_id: scenario_id, steps: scenario["steps"].size })
+  rescue ScenarioError => e
+    respond(client, e.status, { error: e.message })
+  end
+
+  def respond(client, status, payload)
+    body = "#{JSON.generate(payload)}\n"
+    client.write [
+      "HTTP/1.1 #{status} #{STATUS_TEXT.fetch(status)}",
+      "Content-Type: application/json",
+      "Content-Length: #{body.bytesize}",
+      "Connection: close",
+      "",
+      body
+    ].join("\r\n")
+  end
+
+  # --- Client (talks to a daemon already up; never starts one) --------------
+
+  def base_url
+    "http://localhost:#{PORT}"
+  end
+
+  def client_request(req)
+    Net::HTTP.start("localhost", PORT) { |http| http.request(req) }
+  rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, SocketError
+    abort "samba_pay is not responding at #{base_url}; start it with bin/dev (or bin/samba serve)"
+  end
+
+  def client_parse_body(response)
+    JSON.parse(response.body)
+  rescue JSON::ParserError
+    abort "unexpected response from the daemon (HTTP #{response.code}): #{response.body}"
+  end
+
+  def list_scenarios
+    response = client_request(Net::HTTP::Get.new("/scenarios"))
+    abort "error (HTTP #{response.code}): #{response.body}" unless response.code == "200"
+
+    scenarios = client_parse_body(response)
+    width = scenarios.map { |scenario| scenario["name"].length }.max.to_i
+    scenarios.each do |scenario|
+      steps = scenario["steps"]
+      puts format("%-#{width}s  %d %s  %s", scenario["name"], steps, steps == 1 ? "step " : "steps", scenario["description"])
+    end
+  end
+
+  def deliver(name)
+    return usage if name.nil?
+
+    path =
+      if name.match?(%r{\Ahttps?://})
+        "/deliver?url=#{URI.encode_www_form_component(name)}"
+      else
+        "/deliver/#{name}"
+      end
+
+    response = client_request(Net::HTTP::Post.new(path))
+    body = client_parse_body(response)
+
+    if response.code == "202"
+      steps = body["steps"]
+      puts %(scenario "#{body["scenario"]}" fired (#{steps} #{steps == 1 ? "step" : "steps"}); scenario_id: #{body["scenario_id"]}; follow the samba process logs in the bin/dev terminal)
+    else
+      abort "error (HTTP #{response.code}): #{body["error"] || response.body}"
+    end
+  end
+
+  def usage
+    warn <<~USAGE
+      usage: bin/samba <command>
+
+      commands:
+        serve                 runs the HTTP daemon
+        scenarios             lists the available scenarios
+        deliver <scenario>    fires a scenario by name (e.g. bin/samba deliver approved_purchase)
+        deliver <url>         fires a scenario from an http(s) url, e.g. a GitHub
+                              gist raw file (downloaded once, then cached)
+    USAGE
+    exit 1
+  end
+
+  def main(argv)
+    case argv[0]
+    when "serve" then serve
+    when "scenarios" then list_scenarios
+    when "deliver" then deliver(argv[1])
+    else usage
+    end
+  end
+end
+
+if __FILE__ == $PROGRAM_NAME
+  $stdout.sync = true
+  Samba.main(ARGV)
+end

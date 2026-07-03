@@ -1,0 +1,16 @@
+# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
+
+alice_owns_acme:
+  user: alice
+  account: acme
+  role: owner
+
+bob_member_acme:
+  user: bob
+  account: acme
+  role: member
+
+alice_owns_personal:
+  user: alice
+  account: alice_personal
+  role: owner
