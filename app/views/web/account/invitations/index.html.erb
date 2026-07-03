@@ -1,0 +1,32 @@
+<% content_for :title, "Invitations" %>
+
+<div class="rise flex items-start justify-between gap-4">
+  <div>
+    <h1 class="text-3xl font-semibold tracking-tight">Invitations</h1>
+    <p class="mt-2 text-muted">Pending invitations to <span class="text-fg"><%= Current.account.name %></span>.</p>
+  </div>
+  <%= link_to "Invite", new_account_invitation_path,
+              class: "mt-2 shrink-0 cursor-pointer rounded-full bg-fg px-5 py-2.5 text-sm font-semibold text-bg transition hover:bg-white" %>
+</div>
+
+<section class="rise mt-12" style="animation-delay:80ms">
+  <% if @invitations.any? %>
+    <div class="divide-y divide-line">
+      <% @invitations.each do |invitation| %>
+        <div class="flex items-center justify-between gap-4 py-4">
+          <p class="min-w-0 truncate font-medium"><%= invitation.email %></p>
+          <%= button_to "Revoke", account_invitation_path(invitation), method: :delete,
+                        form_class: "contents",
+                        data: { turbo_confirm: "Revoke invitation to #{invitation.email}?" },
+                        class: "shrink-0 cursor-pointer text-sm font-medium text-danger transition hover:opacity-80" %>
+        </div>
+      <% end %>
+    </div>
+  <% else %>
+    <p class="text-muted">No pending invitations.</p>
+  <% end %>
+</section>
+
+<div class="rise mt-10" style="animation-delay:160ms">
+  <%= link_to "Back to account", account_management_path, class: "link-quiet" %>
+</div>

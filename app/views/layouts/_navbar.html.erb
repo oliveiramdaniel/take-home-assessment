@@ -1,0 +1,52 @@
+<header class="sticky top-0 z-10 bg-bg">
+  <nav class="mx-auto flex h-[var(--navbar-height)] w-full max-w-[calc(var(--max-content-width)+var(--container-x)*2)] items-center justify-between px-[var(--container-x)]">
+    <%= link_to(Current.user ? home_path : root_path, class: "block text-fg transition hover:opacity-80", aria: { label: "TLC home" }) do %>
+      <%= render "shared/logo", class: "h-7 w-auto" %>
+    <% end %>
+
+    <% if Current.user %>
+      <div class="relative" data-controller="dropdown"
+           data-action="click@window->dropdown#closeOnOutsideClick keydown.esc@window->dropdown#close">
+        <button type="button" class="avatar transition hover:opacity-90"
+                data-dropdown-target="trigger" data-action="dropdown#toggle"
+                aria-haspopup="true" aria-expanded="false"
+                title="<%= Current.user.username %>" aria-label="Account menu">
+          <%= Current.user.initials %>
+        </button>
+
+        <div data-dropdown-target="menu" role="menu" aria-label="Account" class="menu-panel hidden">
+          <div class="border-b border-line p-4">
+            <p class="truncate font-semibold"><%= Current.user.username %></p>
+            <p class="mt-0.5 truncate text-sm text-muted"><%= Current.user.email %></p>
+            <%= link_to "Edit profile", edit_user_settings_profile_path, role: "menuitem",
+                        class: "mt-3 block rounded-full bg-surface-2 px-4 py-2 text-center text-sm font-medium text-fg transition hover:bg-line" %>
+          </div>
+
+          <div class="p-2">
+            <% if Current.account&.owner_or_admin?(Current.user) %>
+              <%= link_to account_management_path, class: "menu-item", role: "menuitem" do %>
+                <%= icon "users" %>
+                Account
+              <% end %>
+            <% end %>
+
+            <%= link_to user_settings_path, class: "menu-item", role: "menuitem" do %>
+              <%= icon "settings" %>
+              Settings
+            <% end %>
+          </div>
+
+          <div class="border-t border-line p-2">
+            <%= button_to user_session_path, method: :delete, form_class: "block", role: "menuitem",
+                          class: "menu-item" do %>
+              <%= icon "log-out" %>
+              Sign out
+            <% end %>
+          </div>
+        </div>
+      </div>
+    <% else %>
+      <%= link_to "Sign in", new_user_session_path, class: "text-sm text-muted transition hover:text-fg" %>
+    <% end %>
+  </nav>
+</header>

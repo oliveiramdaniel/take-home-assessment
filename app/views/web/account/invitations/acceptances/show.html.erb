@@ -1,0 +1,52 @@
+<% content_for :title, "Accept invitation" %>
+
+<div class="rise">
+  <h1 class="text-3xl font-semibold tracking-tight">You're invited</h1>
+  <p class="mt-4 text-muted">
+    <span class="text-fg"><%= @invitation.invited_by.username %></span> invited you to join
+    <span class="text-fg"><%= @invitation.account.name %></span>.
+  </p>
+</div>
+
+<% if Current.user %>
+  <%= form_with url: account_invitations_acceptance_path(token: @invitation.token), method: :patch,
+                class: "rise mt-10", style: "animation-delay:90ms" do %>
+    <%= submit_tag "Accept invitation", class: "btn-primary" %>
+  <% end %>
+<% else %>
+  <p class="rise mt-4 text-sm text-muted" style="animation-delay:60ms">
+    Create your account to join. You'll sign in with
+    <span class="text-fg"><%= @invitation.email %></span>.
+  </p>
+
+  <%= render "shared/errors", model: @user %>
+
+  <%= form_with model: @user, url: account_invitations_acceptance_path(token: @invitation.token), method: :patch,
+                html: { class: "rise mt-8 space-y-5", style: "animation-delay:90ms" } do |f| %>
+    <div>
+      <%= f.label :username, class: "field-label" %>
+      <%= f.text_field :username, required: true, autofocus: true, autocomplete: "username",
+                       class: "field-input", placeholder: "yourname",
+                       aria: { invalid: @user.errors.key?(:username).presence } %>
+    </div>
+
+    <div>
+      <%= f.label :password, class: "field-label" %>
+      <%= f.password_field :password, required: true, autocomplete: "new-password",
+                           class: "field-input", placeholder: "••••••••",
+                           aria: { invalid: @user.errors.key?(:password).presence } %>
+    </div>
+
+    <div>
+      <%= f.label :password_confirmation, "Confirm password", class: "field-label" %>
+      <%= f.password_field :password_confirmation, required: true, autocomplete: "new-password",
+                           class: "field-input", placeholder: "••••••••" %>
+    </div>
+
+    <%= f.submit "Create account & join", class: "btn-primary" %>
+  <% end %>
+<% end %>
+
+<div class="rise mt-6" style="animation-delay:160ms">
+  <%= link_to "Not now", user_settings_path, class: "text-sm text-muted transition hover:text-fg" %>
+</div>

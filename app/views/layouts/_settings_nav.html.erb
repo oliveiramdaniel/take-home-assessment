@@ -1,0 +1,32 @@
+<%# Desktop: sticky vertical sidebar with icons %>
+<nav class="hidden h-fit w-[240px] shrink-0 self-start sticky top-[calc(var(--navbar-height)+2rem)] min-[1024px]:col-start-1 min-[1024px]:block">
+  <ul class="grid gap-y-0.5">
+    <li>
+      <%= link_to user_settings_path, class: "settings-nav-item", aria: { current: settings_section == :account ? "page" : nil } do %>
+        <%= icon "user", class: "size-5" %>
+        <span>Account</span>
+      <% end %>
+    </li>
+
+    <% if Current.account&.owner_or_admin?(Current.user) %>
+      <li>
+        <%= link_to account_management_path, class: "settings-nav-item", aria: { current: settings_section == :team ? "page" : nil } do %>
+          <%= icon "users", class: "size-5" %>
+          <span>Team</span>
+        <% end %>
+      </li>
+    <% end %>
+  </ul>
+</nav>
+
+<%# Mobile: horizontal underline tab bar %>
+<div class="sticky top-[var(--navbar-height)] z-10 -mx-[var(--container-x)] bg-bg min-[1024px]:hidden">
+  <nav class="scrollbar-none flex gap-x-6 overflow-x-auto px-[var(--container-x)]">
+    <%= link_to "Account", user_settings_path, class: "settings-tab",
+                aria: { current: settings_section == :account ? "page" : nil } %>
+    <% if Current.account&.owner_or_admin?(Current.user) %>
+      <%= link_to "Team", account_management_path, class: "settings-tab",
+                  aria: { current: settings_section == :team ? "page" : nil } %>
+    <% end %>
+  </nav>
+</div>

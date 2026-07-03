@@ -1,0 +1,10 @@
+<% if model.errors.any? %>
+  <div class="mb-6 rounded-xl border border-danger/30 bg-danger/10 px-4 py-3 text-sm text-danger">
+    <p class="font-semibold"><%= pluralize(model.errors.count, "thing") %> needs fixing</p>
+    <ul class="mt-1.5 list-disc space-y-0.5 pl-5 marker:text-danger/50">
+      <% model.errors.full_messages.each do |message| %>
+        <li><%= message %></li>
+      <% end %>
+    </ul>
+  </div>
+<% end %>

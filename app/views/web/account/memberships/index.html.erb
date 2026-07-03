@@ -1,0 +1,32 @@
+<% content_for :title, "Members" %>
+
+<div class="rise">
+  <h1 class="text-3xl font-semibold tracking-tight">Members</h1>
+  <p class="mt-2 text-muted">People with access to <span class="text-fg"><%= Current.account.name %></span>.</p>
+</div>
+
+<section class="rise mt-12" style="animation-delay:80ms">
+  <div class="divide-y divide-line">
+    <% @memberships.each do |membership| %>
+      <div class="flex items-center justify-between gap-4 py-4">
+        <div class="min-w-0">
+          <p class="truncate font-medium"><%= membership.user.username %></p>
+          <p class="mt-0.5 truncate text-sm text-muted"><%= membership.user.email %></p>
+        </div>
+        <div class="flex shrink-0 items-center gap-4">
+          <span class="text-sm text-muted"><%= membership.role %></span>
+          <% if membership.removable_by?(Current.user) %>
+            <%= button_to "Remove", account_membership_path(membership), method: :delete,
+                          form_class: "contents",
+                          data: { turbo_confirm: "Remove #{membership.user.username}?" },
+                          class: "cursor-pointer text-sm font-medium text-danger transition hover:opacity-80" %>
+          <% end %>
+        </div>
+      </div>
+    <% end %>
+  </div>
+</section>
+
+<div class="rise mt-10" style="animation-delay:160ms">
+  <%= link_to "Back to account", account_management_path, class: "link-quiet" %>
+</div>

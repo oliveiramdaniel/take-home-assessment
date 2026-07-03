@@ -1,0 +1,8 @@
+Hi <%= @user.username %>,
+
+Someone requested a password reset for your account. If that was you, use
+the link below to choose a new password. It expires in 15 minutes.
+
+<%= edit_user_password_url(token: @token) %>
+
+If you didn't request this, you can safely ignore this email.

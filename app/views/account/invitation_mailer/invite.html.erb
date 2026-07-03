@@ -1,0 +1,7 @@
+<p>Hi,</p>
+
+<p><%= @invitation.invited_by.username %> invited you to join <strong><%= @account.name %></strong> on TLC.</p>
+
+<p><%= link_to "Accept invitation", @url %></p>
+
+<p>If you weren't expecting this, you can ignore this email.</p>

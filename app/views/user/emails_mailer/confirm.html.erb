@@ -1,0 +1,7 @@
+<p>Hi <%= @user.username %>,</p>
+
+<p>We received a request to change the email address on your account to this one. If that was you, use the link below to confirm it. It expires in 24 hours.</p>
+
+<p><%= link_to "Confirm this email address", edit_user_email_change_url(token: @token) %></p>
+
+<p>If you didn't request this, you can safely ignore this email and your address will stay unchanged.</p>

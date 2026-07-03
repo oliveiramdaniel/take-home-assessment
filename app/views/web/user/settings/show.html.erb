@@ -1,0 +1,43 @@
+<% content_for :title, "Account" %>
+
+<section class="rise flex flex-col gap-6">
+  <div class="avatar-lg"><%= Current.user.initials %></div>
+
+  <div class="flex flex-col gap-1">
+    <h1 class="truncate text-3xl font-semibold tracking-tight"><%= Current.user.username %></h1>
+    <p class="truncate text-muted"><%= Current.user.email %></p>
+  </div>
+</section>
+
+<section class="rise mt-12 flex flex-col gap-4" style="animation-delay:80ms">
+  <h2 class="text-lg font-semibold">Personal details</h2>
+
+  <div class="divide-y divide-line">
+    <div class="grid grid-cols-[1fr_auto] items-center gap-x-4 py-[14px]">
+      <div class="min-w-0">
+        <p class="font-medium">Name</p>
+        <p class="mt-0.5 truncate text-sm text-muted"><%= Current.user.username %></p>
+      </div>
+      <%= link_to "Edit", edit_user_settings_profile_path, class: "edit-link" %>
+    </div>
+
+    <div class="grid grid-cols-[1fr_auto] items-center gap-x-4 py-[14px]">
+      <div class="min-w-0">
+        <p class="font-medium">Email address</p>
+        <p class="mt-0.5 truncate text-sm text-muted"><%= Current.user.email %></p>
+        <% if Current.user.email_change_pending? %>
+          <p class="mt-0.5 truncate text-sm text-fg">Pending confirmation: <%= Current.user.pending_email %></p>
+        <% end %>
+      </div>
+      <%= link_to "Edit", edit_user_settings_email_path, class: "edit-link" %>
+    </div>
+
+    <div class="grid grid-cols-[1fr_auto] items-center gap-x-4 py-[14px]">
+      <div class="min-w-0">
+        <p class="font-medium">Password</p>
+        <p class="mt-1 text-sm tracking-widest text-muted">••••••••••••</p>
+      </div>
+      <%= link_to "Edit", edit_user_settings_password_path, class: "edit-link" %>
+    </div>
+  </div>
+</section>

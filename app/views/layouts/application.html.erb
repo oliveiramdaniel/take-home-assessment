@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <%= render "layouts/head" %>
+  </head>
+
+  <body class="min-h-screen bg-bg font-sans text-fg antialiased">
+    <%= render "layouts/navbar" %>
+
+    <main class="mx-auto w-full max-w-[calc(var(--max-content-width)+var(--container-x)*2)] px-[var(--container-x)] py-12 min-[1024px]:py-16">
+      <div class="mx-auto w-full max-w-[640px]">
+        <%= render "layouts/flash" %>
+        <%= yield %>
+      </div>
+    </main>
+  </body>
+</html>

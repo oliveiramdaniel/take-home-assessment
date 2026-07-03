@@ -1,0 +1,38 @@
+<% content_for :title, "Home" %>
+
+<div class="rise">
+  <h1 class="truncate text-3xl font-semibold tracking-tight">
+    Welcome, <%= Current.user.username %>
+  </h1>
+  <% if Current.account %>
+    <p class="mt-2 truncate text-muted">
+      You're working in <span class="text-fg"><%= Current.account.name %></span>.
+    </p>
+  <% else %>
+    <p class="mt-2 text-muted">You're not part of any account yet.</p>
+  <% end %>
+</div>
+
+<section class="rise mt-12" style="animation-delay:80ms">
+  <h2 class="text-lg font-semibold">Quick links</h2>
+
+  <div class="mt-2 divide-y divide-line">
+    <% if Current.account&.owner_or_admin?(Current.user) %>
+      <div class="flex items-center justify-between gap-4 py-4">
+        <div class="min-w-0">
+          <p class="font-medium">Account</p>
+          <p class="mt-0.5 truncate text-sm text-muted">Manage members and invitations.</p>
+        </div>
+        <%= link_to "Open", account_management_path, class: "row-action" %>
+      </div>
+    <% end %>
+
+    <div class="flex items-center justify-between gap-4 py-4">
+      <div class="min-w-0">
+        <p class="font-medium">Settings</p>
+        <p class="mt-0.5 truncate text-sm text-muted">Your profile and password.</p>
+      </div>
+      <%= link_to "Open", user_settings_path, class: "row-action" %>
+    </div>
+  </div>
+</section>
